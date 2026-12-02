@@ -8967,6 +8967,137 @@ def _first_path_segment_sql() -> str:
     )
 
 
+def _common_folder(first: str, last: str) -> str:
+    """The deepest folder two paths share, in the paths' own spelling.
+
+    Fed the lexicographic MIN and MAX of a set of paths, this is the folder
+    every path in the set sits under: any prefix the two extremes share, every
+    string sorted between them shares too.
+    """
+    limit = min(len(first), len(last))
+    index = 0
+    while index < limit and first[index] == last[index]:
+        index += 1
+    prefix = first[:index]
+    cut = max(prefix.rfind("\\"), prefix.rfind("/"))
+    if index == len(first) == len(last):
+        # One file: its own folder is the root.
+        cut = max(first.rfind("\\"), first.rfind("/"))
+    return prefix[:cut] if cut > 0 else ""
+
+
+def _folder_label(root: str) -> str:
+    parts = [part for part in root.replace("\\", "/").split("/") if part]
+    return parts[-1] if parts else ""
+
+
+def _local_child_folder(path: str, root: str) -> str:
+    """The first folder below ``root`` that holds ``path``; '' for a file
+    sitting directly in the root."""
+    rest = path[len(root):].replace("\\", "/").lstrip("/")
+    return rest.split("/", 1)[0] if "/" in rest else ""
+
+
+def _add_local_folder_locations(
+    entries,
+    counts: dict[str, int],
+    severity_counts: dict[str, dict[str, int]],
+    child_counts: dict[tuple[str, str], int],
+    child_severity: dict[tuple[str, str], dict[str, int]],
+) -> None:
+    """Locations for share-less local-folder assets.
+
+    A local scan has no share, so "Where the risk is" stayed empty for every
+    workspace that only scanned folders. The scanned folder is the place to
+    go, and its first-level folders are the children - the same two levels a
+    share gets. ``entries`` is (group, path, risk) per asset; the root is
+    worked out per group (a scan), so two scans of different folders stay
+    two locations.
+    """
+    groups: dict[str, list[tuple[str, str]]] = {}
+    for group, path, risk in entries:
+        if path:
+            groups.setdefault(str(group or ""), []).append((str(path), str(risk or "").upper()))
+    for items in groups.values():
+        paths = [path for path, _ in items]
+        root = _common_folder(min(paths), max(paths))
+        label = _folder_label(root)
+        if not label:
+            continue
+        for path, risk in items:
+            counts[label] = counts.get(label, 0) + 1
+            if risk:
+                by_severity = severity_counts.setdefault(label, {})
+                by_severity[risk] = by_severity.get(risk, 0) + 1
+            folder = _local_child_folder(path, root)
+            if folder:
+                key = (label, folder)
+                child_counts[key] = child_counts.get(key, 0) + 1
+                if risk:
+                    by_child = child_severity.setdefault(key, {})
+                    by_child[risk] = by_child.get(risk, 0) + 1
+
+
+def _local_folder_locations_sql(
+    conn,
+    tenant_id: str,
+    counts: dict[str, int],
+    severity_counts: dict[str, dict[str, int]],
+    child_counts: dict[tuple[str, str], int],
+    child_severity: dict[tuple[str, str], dict[str, int]],
+) -> None:
+    """The SQL form of _add_local_folder_locations: aggregates only, never the
+    asset rows. The root per scan comes from MIN/MAX of its paths; the child
+    folder from one GROUP BY per distinct root."""
+    local_scope = (
+        "a.tenant_id = ? AND a.source = 'local' AND COALESCE(a.share, '') = '' "
+        "AND COALESCE(a.path, '') <> ''"
+    )
+    bounds = conn.execute(
+        "SELECT MIN(a.path) AS lo, MAX(a.path) AS hi FROM assets AS a "
+        "WHERE " + local_scope + " GROUP BY a.current_scan_id",
+        (tenant_id,),
+    ).fetchall()
+    roots = {
+        root for root in (_common_folder(str(row["lo"] or ""), str(row["hi"] or "")) for row in bounds)
+        if _folder_label(root)
+    }
+    # A root inside another root is the same place seen by a narrower scan.
+    def _under(inner: str, outer: str) -> bool:
+        return inner != outer and inner.replace("\\", "/").startswith(outer.replace("\\", "/") + "/")
+
+    roots = {root for root in roots if not any(_under(root, other) for other in roots)}
+    rest = "replace(substr(a.path, ?), '\\', '/')"
+    if db.is_postgres():
+        folder_sql = f"CASE WHEN strpos({rest}, '/') > 0 THEN split_part({rest}, '/', 1) ELSE '' END"
+    else:
+        folder_sql = f"CASE WHEN instr({rest}, '/') > 0 THEN substr({rest}, 1, instr({rest}, '/') - 1) ELSE '' END"
+    params_in_folder = folder_sql.count("?")
+    for root in sorted(roots):
+        label = _folder_label(root)
+        start = len(root) + 2  # 1-based, past the separator after the root
+        rows = conn.execute(
+            "SELECT " + folder_sql + " AS folder, a.risk_level AS severity, COUNT(*) AS n "
+            "FROM assets AS a WHERE " + local_scope + " AND substr(a.path, 1, ?) = ? "
+            "GROUP BY folder, a.risk_level",
+            (*([start] * params_in_folder), tenant_id, len(root), root),
+        ).fetchall()
+        for row in rows:
+            count = int(row["n"] or 0)
+            severity = str(row["severity"] or "").upper()
+            counts[label] = counts.get(label, 0) + count
+            if severity:
+                by_severity = severity_counts.setdefault(label, {})
+                by_severity[severity] = by_severity.get(severity, 0) + count
+            folder = str(row["folder"] or "")
+            if folder:
+                key = (label, folder)
+                child_counts[key] = child_counts.get(key, 0) + count
+                if severity:
+                    by_child = child_severity.setdefault(key, {})
+                    by_child[severity] = by_child.get(severity, 0) + count
+
+
 def _location_tree(
     counts: dict[str, int],
     severity_counts: dict[str, dict[str, int]],
@@ -9006,6 +9137,10 @@ def _location_tree(
         reverse=True,
     )[:shares]
 
+    # Three folders each when the card is full of places; when there are only
+    # one or two (a single scanned folder), the room goes to their folders.
+    if ordered:
+        children = max(children, 24 // len(ordered) - 1)
     items: list[dict] = []
     for share in ordered:
         items.append(node(share, share, 0, "", counts[share], severity_counts.get(share, {})))
@@ -9184,6 +9319,14 @@ def _facets_from_rows(rows: list[dict], source: str) -> dict:
             if risk:
                 by_severity = framework_severity_counts.setdefault(framework, {})
                 by_severity[risk] = by_severity.get(risk, 0) + 1
+    _add_local_folder_locations(
+        (
+            (row.get("current_scan_id") or row.get("scan_id") or "", row.get("path"), row.get("risk_level"))
+            for row in rows
+            if str(row.get("source") or "").lower() == "local" and not str(row.get("share") or "").strip()
+        ),
+        location_counts, location_severity_counts, child_counts, child_severity,
+    )
     if protected_count:
         finding_counts["Protected / locked"] = protected_count
     classified_count = sum(1 for row in rows if int(row.get("finding_count") or 0) > 0)
@@ -9379,6 +9522,13 @@ def _inventory_facets(tenant_id: str, source: str = "") -> dict:
                     "GROUP BY a.share, folder, a.risk_level",
                     (tenant_id,),
                 ).fetchall()
+                local_counts: dict[str, int] = {}
+                local_severity: dict[str, dict[str, int]] = {}
+                local_child_counts: dict[tuple[str, str], int] = {}
+                local_child_severity: dict[tuple[str, str], dict[str, int]] = {}
+                _local_folder_locations_sql(
+                    conn, tenant_id, local_counts, local_severity, local_child_counts, local_child_severity,
+                )
             finding_counts: dict[str, int] = {}
             finding_severity_counts: dict[str, dict[str, int]] = {}
             for row in finding_rows:
@@ -9423,6 +9573,17 @@ def _inventory_facets(tenant_id: str, source: str = "") -> dict:
                 severity = str(row["severity"] or "").upper()
                 if severity:
                     location_severity_counts.setdefault(value, {})[severity] = count
+            # Local-folder scans have no share; their scanned folder is the place.
+            for value, count in local_counts.items():
+                location_counts[value] = location_counts.get(value, 0) + count
+                target = location_severity_counts.setdefault(value, {})
+                for severity, n in local_severity.get(value, {}).items():
+                    target[severity] = target.get(severity, 0) + n
+            for key, count in local_child_counts.items():
+                child_counts[key] = child_counts.get(key, 0) + count
+                target = child_severity.setdefault(key, {})
+                for severity, n in local_child_severity.get(key, {}).items():
+                    target[severity] = target.get(severity, 0) + n
             protected_count = int(protected_row["n"] if protected_row else 0)
             if protected_count:
                 finding_counts["Protected / locked"] = protected_count

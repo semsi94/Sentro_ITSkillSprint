@@ -3533,7 +3533,6 @@ function getVisibleInventoryFiles(files = latestFiles) {
 
 function renderInventoryControlState(files = latestFiles, visible = getVisibleInventoryFiles(files), serverPage = null) {
   updateInventoryFilterOptions(files || []);
-  renderInventoryRiskSelection();
   facetRealOptions(inventoryRiskSelect).forEach((option) => {
     const risk = option.value || "ALL";
     const serverCounts = serverPage && inventoryFacets ? inventoryFacets.risk_counts || {} : null;
@@ -3551,6 +3550,9 @@ function renderInventoryControlState(files = latestFiles, visible = getVisibleIn
     const label = option.dataset.label || (option.dataset.label = option.textContent);
     option.textContent = `${label} (${count.toLocaleString()})`;
   });
+  // After the counts: the summary copies the chosen option's text, and copied
+  // before, it showed the previous count ("All severities (0)" over 362 files).
+  renderInventoryRiskSelection();
   if (inventoryContextMetrics) {
     const sensitive = serverPage
       ? visible.filter((file) => Number(file.finding_count || (file.findings || []).length) > 0).length
@@ -8235,7 +8237,7 @@ function renderLocationsCard() {
   const pressing = rows.filter((entry) => entry.critical || entry.high).length;
   // Counted over the whole estate, then trimmed to what the card can hold:
   // the meta describes the tenant, not the visible slice.
-  setCardMeta("#locations-card-meta", `${shares.length} shares · ${pressing} need attention`);
+  setCardMeta("#locations-card-meta", `${shares.length} ${shares.length === 1 ? "location" : "locations"} · ${pressing} need attention`);
   const max = Math.max(...rows.map((entry) => entry.total), 1);
   rows = rows.slice(0, dashListCapacity("#locations-card", 29, { min: 6, max: 25 }));
   // A tree, because "Shares" and "Shares/IT" are not siblings and the flat
@@ -10207,6 +10209,14 @@ async function restoreLatestSavedReport(historyItems = latestHistoryItems, conte
     }
   }
   clearActiveScanReport("No non-demo saved scan loaded. Run an endpoint or real file-server scan.");
+  // No report to open is not an empty inventory: the estate is on the server
+  // (every saved scan's assets, demo scans too when the service is set to keep
+  // them), and Findings pages it from there. Clearing alone left the page at
+  // "No findings found" over an estate of hundreds of files.
+  if (canUseInventoryPageWindow()) {
+    scanMeta.textContent = "Showing the saved inventory.";
+    await refreshInventoryPageWindow();
+  }
 }
 
 function activeCompactReportCount(report = {}) {
